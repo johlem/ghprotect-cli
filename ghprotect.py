@@ -23,8 +23,9 @@ from datetime import datetime
 from pathlib import Path
 from urllib.parse import quote, urlsplit
 
-VERSION = "0.2.0"
+VERSION = "0.2.1"
 TOOL = "ghprotect"
+ME = "python3 ghprotect.py" if sys.argv[0].endswith("ghprotect.py") else TOOL  # for the hints: installed or not
 OK, GAP, NA, UNKNOWN = "ok", "missing", "not_available", "not_checked"
 WORDS = {OK: "protected", GAP: "missing", NA: "not available", UNKNOWN: "not checked"}
 REPO_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9._-]+")
@@ -325,7 +326,7 @@ class Audit:
         self.gh, self.wanted = github, (checks, codeql, signed)
         answer = github.get(f"repos/{repo}")
         if answer.code == 404:
-            raise Problem(f"{repo} was not found, or this account cannot see it", "ghprotect doctor")
+            raise Problem(f"{repo} was not found, or this account cannot see it", f"{ME} doctor")
         if not answer.ok:
             raise Problem(f"Cannot read {repo}: {answer.error}")
         self.info = answer.data
@@ -610,7 +611,7 @@ def last_report():
     try:
         return json.loads((state_dir() / "last-report.json").read_text(encoding="utf-8"))
     except FileNotFoundError:
-        raise Problem("There is no report yet", "ghprotect run audit OWNER/REPO")
+        raise Problem("There is no report yet", f"{ME} run audit OWNER/REPO")
     except ValueError:
         raise Problem("The last report cannot be read", "run a new check")
 
@@ -774,7 +775,7 @@ def run_audit(gh, repo=None, profile="auto"):
         except KeyboardInterrupt:
             save_report(make_report(account, entries, errors, complete=False))
             SCREEN.end_progress()
-            SCREEN.note("warn", f"Stopped after {len(entries)} of {len(kept)}. The partial report is kept: ghprotect export report")
+            SCREEN.note("warn", f"Stopped after {len(entries)} of {len(kept)}. The partial report is kept: {ME} export report")
             raise
         SCREEN.end_progress()
     report = make_report(account, entries, errors)
@@ -858,7 +859,7 @@ def run_protect(gh, repo, profile="auto", checks=(), codeql=False, signed=False,
     for item in after["review"]:
         if item["state"] == OK and "cannot merge" in item["detail"]:
             SCREEN.out(f"  {SCREEN.mark('warn')} {item['label']}: {item['detail']}")
-    SCREEN.out(f"To undo: ghprotect run restore {audit.repo}")
+    SCREEN.out(f"To undo: {ME} run restore {audit.repo}")
     return 1 if failed else 3 if left else 0
 
 
@@ -1202,7 +1203,7 @@ def dispatch(args, parser):
         return 0
     if args.object == "audit":
         if bool(args.repo) == args.all:
-            raise Problem("Give one repository, or --all", "ghprotect run audit alex/hello", 2)
+            raise Problem("Give one repository, or --all", f"{ME} run audit alex/hello", 2)
         form = "json" if args.json else args.format
         report, entries, errors = run_audit(gh, None if args.all else parse_repo(args.repo), args.profile)
         if form or args.output:

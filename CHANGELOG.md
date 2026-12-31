@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.2.1
+
+- Hints give the command to type when ghprotect is run without being installed.
+- Tests no longer hang on macOS.
+
 ## 0.2.0
 
 - New protection: immutable releases.

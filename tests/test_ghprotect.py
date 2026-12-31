@@ -273,6 +273,9 @@ class Nist(Base):
 
 
 class Usage(Base):
+    def test_hints_name_the_command_really_used(self):
+        self.assertIn("python3 ghprotect.py run audit", self.run_tool("export", "report", code=1).stderr)
+
     def test_wrong_usage(self):
         self.run_tool(code=2)
         self.run_tool("run", "audit", code=2)
@@ -303,16 +306,20 @@ class Menu(Base):
         import re
         import select
         import signal
+        import time
         pid, fd = pty.fork()
         if pid == 0:
             os.chdir(self.dir)
             os.execve(sys.executable, [sys.executable, str(HERE.parent / "ghprotect.py")], {**self.env, "TERM": "xterm"})
-        text, keys, seen = "", list(keys), 0
-        while select.select([fd], [], [], 20)[0]:
+        text, keys, seen, end = "", list(keys), 0, time.monotonic() + 60
+        while time.monotonic() < end and select.select([fd], [], [], 20)[0]:
             try:
-                text += os.read(fd, 4096).decode("utf-8", "replace")
-            except OSError:
+                data = os.read(fd, 4096)
+            except OSError:  # how Linux says that the terminal is closed
                 break
+            if not data:  # how macOS says it
+                break
+            text += data.decode("utf-8", "replace")
             if re.search(r"(: |\[y/N\] |menu )$", text[seen:]) and keys:
                 seen = len(text)
                 os.write(fd, keys.pop(0).encode())
