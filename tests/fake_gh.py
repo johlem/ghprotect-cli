@@ -3,6 +3,7 @@
 
 State lives in the JSON file named by FAKE_GH; every write is listed in its "writes".
 """
+import base64
 import json
 import os
 import sys
@@ -22,12 +23,12 @@ def seed():
                 "analyses": [], "on": [], "workflow": {"default_workflow_permissions": "write",
                                                        "can_approve_pull_request_reviews": False},
                 "forks": "first_time_contributors", "legacy": None,
-                "collaborators": [{"login": "alex", "role_name": "admin"}], "keys": [], "hooks": [], "fail": {}, **more}
+                "collaborators": [{"login": "alex", "role_name": "admin"}], "keys": [], "hooks": [], "files": {}, "fail": {}, **more}
     old = {"id": 7, "name": "old-main", "target": "branch", "enforcement": "active", "bypass_actors": [],
            "conditions": {"ref_name": {"include": ["~DEFAULT_BRANCH"], "exclude": []}}, "updated_at": "t0",
            "rules": [{"type": "pull_request", "parameters": {"required_approving_review_count": 1}}]}
     return {"login": "alex", "writes": [], "clock": 1, "delay": 0, "repos": {
-        "alex/hello": repo("hello"),
+        "alex/hello": repo("hello", files={"SECURITY.md": "x", ".github/workflows/test.yml": f"      - uses: actions/checkout@{'a' * 40} # v7\n"}),
         "alex/weather": repo("weather", push="enabled", rulesets=[old], keys=[{"title": "server", "read_only": False}],
                              on=["vulnerability-alerts", "automated-security-fixes"]),
         "alex/recipes": repo("recipes", languages=[]),
@@ -111,7 +112,7 @@ def main():
         out({"state": repo["codeql"], "languages": repo["languages"]})
     elif rest == "code-scanning/analyses":
         out(repo["analyses"]) if repo["analyses"] else stop(404, "no analysis found")
-    elif rest in ("vulnerability-alerts", "automated-security-fixes", "private-vulnerability-reporting"):
+    elif rest in ("vulnerability-alerts", "automated-security-fixes", "private-vulnerability-reporting", "immutable-releases"):
         on = rest in repo["on"]
         if method == "PUT" and not on:
             repo["on"].append(rest)
@@ -131,6 +132,13 @@ def main():
             repo["forks"] = body["approval_policy"]
         else:
             out({"approval_policy": repo["forks"]})
+    elif rest == "contents" or rest.startswith("contents/"):
+        where = rest[8:].strip("/")
+        if where in repo["files"]:
+            out({"encoding": "base64", "content": base64.b64encode(repo["files"][where].encode()).decode()})
+        else:
+            names = [f[len(where):].strip("/") for f in repo["files"] if not where or f.startswith(where + "/")]
+            out([{"name": n, "type": "file"} for n in names if "/" not in n]) if names else stop(404, "Not Found")
     elif rest.startswith("branches/"):
         out(repo["legacy"]) if repo["legacy"] else stop(404, "Branch not protected")
     elif rest in ("collaborators", "keys", "hooks"):

@@ -5,6 +5,7 @@ One file, Python 3.9+, no dependency. All network access goes through the
 official GitHub CLI (gh): this program never sees or stores a token.
 """
 import argparse
+import base64
 import csv
 import difflib
 import io
@@ -22,11 +23,23 @@ from datetime import datetime
 from pathlib import Path
 from urllib.parse import quote, urlsplit
 
-VERSION = "0.1.0"
+VERSION = "0.2.0"
 TOOL = "ghprotect"
 OK, GAP, NA, UNKNOWN = "ok", "missing", "not_available", "not_checked"
 WORDS = {OK: "protected", GAP: "missing", NA: "not available", UNKNOWN: "not checked"}
 REPO_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9._-]+")
+
+# The closest NIST recommendation to each check. A pointer for the reader, not proof of compliance.
+# SSDF: SP 800-218 version 1.1. The others are requirements of SP 800-204D.
+NIST = {
+    "protect_main": "SSDF PS.1.1", "protect_tags": "SSDF PS.3.1", "immutable_releases": "SSDF PS.2.1, PS.3.1",
+    "secret_scanning": "SP 800-204D COMMIT-REQ-1, DEPLOY-REQ-1", "secret_scanning_push_protection": "SP 800-204D COMMIT-REQ-2",
+    "codeql": "SSDF PW.7.2, RV.1.2", "private_reporting": "SSDF RV.1.1, RV.1.3", "security_policy": "SSDF RV.1.3",
+    "dependabot_alerts": "SSDF PW.4.4, RV.1.1", "dependabot_fixes": "SSDF PW.4.1",
+    "actions_token": "SSDF PS.1.1", "actions_forks": "SP 800-204D PULL-PUSH-REQ-3",
+    "pinned_actions": "SP 800-204D PULL-PUSH-REQ-2", "signed_commits": "SSDF PS.1.1; SP 800-204D COMMIT-REQ-2",
+    "collaborators": "SSDF PS.1.1", "deploy_keys": "SSDF PS.1.1",
+}
 
 
 class Problem(Exception):
@@ -209,8 +222,10 @@ def ruleset(name, target, include, rules):
             "conditions": {"ref_name": {"include": [include], "exclude": []}}, "rules": rules}
 
 
-def main_ruleset(profile, checks=(), codeql=False):
+def main_ruleset(profile, checks=(), codeql=False, signed=False):
     rules = [{"type": "deletion"}, {"type": "non_fast_forward"}]
+    if signed:
+        rules.append({"type": "required_signatures"})
     if profile == "code":
         rules += [{"type": "required_linear_history"},
                   {"type": "pull_request", "parameters": {
@@ -296,7 +311,7 @@ def merge_ruleset(have, want):
 
 def finding(key, label, state, detail="", fix=None):
     """fix: request that closes the gap, plus the request that undoes it."""
-    return {"id": key, "label": label, "state": state, "detail": detail, "fix": fix}
+    return {"id": key, "label": label, "state": state, "detail": detail, "nist": NIST.get(key, ""), "fix": fix}
 
 
 def request(method, path, body=None):
@@ -306,8 +321,8 @@ def request(method, path, body=None):
 class Audit:
     """Reads the settings of one repository. Never changes anything."""
 
-    def __init__(self, github, repo, profile="auto", checks=(), codeql=False):
-        self.gh, self.checks, self.codeql = github, checks, codeql
+    def __init__(self, github, repo, profile="auto", checks=(), codeql=False, signed=False):
+        self.gh, self.wanted = github, (checks, codeql, signed)
         answer = github.get(f"repos/{repo}")
         if answer.code == 404:
             raise Problem(f"{repo} was not found, or this account cannot see it", "ghprotect doctor")
@@ -343,12 +358,13 @@ class Audit:
         return Answer(200, found)
 
     def run(self):
-        steps = [lambda: self.ruleset("protect_main", "Main branch", main_ruleset(self.profile, self.checks, self.codeql)),
+        steps = [lambda: self.ruleset("protect_main", "Main branch", main_ruleset(self.profile, *self.wanted)),
                  lambda: self.ruleset("protect_tags", "Version tags (v*)", tag_ruleset()),
                  lambda: self.secrets("secret_scanning", "Secret scanning"),
                  lambda: self.secrets("secret_scanning_push_protection", "Secret push protection"),
-                 self.code_scanning, self.reporting, self.alerts, self.fixes, self.token, self.forks]
-        reviews = [self.other_rulesets, self.legacy, self.collaborators, self.keys, self.hooks]
+                 self.code_scanning, self.reporting, self.policy, self.alerts, self.fixes,
+                 self.releases, self.token, self.forks, self.pinned]
+        reviews = [self.signed, self.other_rulesets, self.legacy, self.collaborators, self.keys, self.hooks]
         with ThreadPoolExecutor(4) as pool:
             results = [pool.submit(step) for step in steps + reviews]
             results = [r.result() for r in results]
@@ -460,11 +476,69 @@ class Audit:
             "do": request("PUT", path, {"approval_policy": "all_external_contributors"}),
             "undo": request("PUT", path, {"approval_policy": old})})
 
+    def releases(self):
+        found = self.switch("immutable_releases", "Immutable releases", "immutable-releases")
+        if found["fix"]:
+            found["fix"]["text"] = "make new releases immutable: files and tag locked once published"
+        return found
+
+    def folder(self, path, base=None):
+        """Files of a folder, by lowercase name. A folder that does not exist is empty."""
+        answer = self.gh.get(f"{base or self.base}/contents/{path}")
+        if answer.code == 404:
+            return {}
+        if not answer.ok or not isinstance(answer.data, list):
+            raise Problem(answer.error or f"cannot list {path or 'the files'}")
+        return {x["name"].lower(): x["name"] for x in answer.data if x["type"] == "file"}
+
+    def policy(self):
+        key, label = "security_policy", "Security policy"
+        if not self.public:
+            return finding(key, label, NA, "public repositories only")
+        try:
+            for place in ("", ".github", "docs"):
+                if "security.md" in self.folder(place):
+                    return finding(key, label, OK, f"{place}/SECURITY.md".lstrip("/"))
+            shared = f"repos/{self.repo.split('/')[0]}/.github"  # default files of the account
+            for place in ("", ".github", "docs"):
+                if "security.md" in self.folder(place, shared):
+                    return finding(key, label, OK, "from the account's .github repository")
+        except Problem as problem:
+            return finding(key, label, UNKNOWN, str(problem))
+        return finding(key, label, GAP, "by hand: add a SECURITY.md that says how to report a flaw")
+
+    def pinned(self):
+        """Actions of others must be named by commit: a tag can be moved to other code."""
+        key, label, loose, total = "pinned_actions", "Actions pinned to a commit", set(), 0
+        try:
+            for low, name in self.folder(".github/workflows").items():
+                if not low.endswith((".yml", ".yaml")):
+                    continue
+                answer = self.gh.get(f"{self.base}/contents/.github/workflows/{quote(name, safe='')}")
+                if not answer.ok or answer.data.get("encoding") != "base64":
+                    raise Problem(answer.error or f"cannot read {clean(name)}")
+                for used in actions_used(base64.b64decode(answer.data["content"]).decode("utf-8", "replace")):
+                    total += 1
+                    if not re.search(r"@([0-9a-f]{40}|sha256:[0-9a-f]{64})$", used):
+                        loose.add(clean(used))
+        except Problem as problem:
+            return finding(key, label, UNKNOWN, str(problem))
+        if loose:
+            return finding(key, label, GAP, f"by hand: {', '.join(sorted(loose))}")
+        return finding(key, label, OK, f"{total} pinned" if total else "no outside action used")
+
     # Listed for the user to judge; never changed.
     def review(self, key, label, answer, lines, warning=""):
         state = OK if answer.ok else UNKNOWN
-        return {"id": key, "label": label, "state": state, "items": lines if answer.ok else [],
+        return {"id": key, "label": label, "state": state, "items": lines if answer.ok else [], "nist": NIST.get(key, ""),
                 "detail": warning if answer.ok else answer.error}
+
+    def signed(self):
+        if self.rulesets.code == 403 and "upgrade" in self.rulesets.error.lower():
+            return self.review("signed_commits", "Signed commits", Answer(200), ["not required"])
+        needed = any(r["type"] == "required_signatures" for x in (self.rulesets.data or {}).values()
+                     if x["enforcement"] == "active" and x["target"] == "branch" for r in x["rules"])
+        return self.review("signed_commits", "Signed commits", self.rulesets, ["required" if needed else "not required"])
 
     def other_rulesets(self):
         if self.rulesets.code == 403 and "upgrade" in self.rulesets.error.lower():
@@ -507,6 +581,13 @@ class Audit:
         # Host only: the path of a webhook often holds a secret.
         items = [clean(urlsplit((x.get("config") or {}).get("url") or "").hostname or "?") for x in answer.data or []]
         return self.review("webhooks", "Webhooks", answer, items)
+
+
+def actions_used(text):
+    """Outside actions, reusable workflows and images named in a workflow file."""
+    lines = [line for line in text.splitlines() if not line.lstrip().startswith("#")]
+    found = re.findall(r"""(?:^|[\s{,])["']?uses["']?\s*:\s*["']?([^\s"'#,}]+)""", "\n".join(lines))
+    return [x for x in found if not x.startswith("./")]
 
 
 # --- Reports ------------------------------------------------------------------
@@ -587,13 +668,13 @@ def rows(report):
             for item in entry[part]:
                 detail = "; ".join(item.get("items", []) + ([item["detail"]] if item["detail"] else []))
                 state = "to review" if part == "review" and item["state"] == OK else WORDS[item["state"]]
-                yield entry["repository"], entry["visibility"], entry["profile"], item["label"], state, detail
+                yield entry["repository"], entry["visibility"], entry["profile"], item["label"], state, detail, item.get("nist", "")
     for item in report["errors"]:
-        yield item["repository"], "", "", "Audit", "failed", item["error"]
+        yield item["repository"], "", "", "Audit", "failed", item["error"], ""
 
 
 def render(report, form):
-    header = ("Repository", "Visibility", "Profile", "Check", "State", "Detail")
+    header = ("Repository", "Visibility", "Profile", "Check", "State", "Detail", "Closest NIST reference")
     if form == "json":
         return json.dumps(report, indent=2, ensure_ascii=False) + "\n"
     if form == "csv":
@@ -608,6 +689,7 @@ def render(report, form):
              f"{status.capitalize()} report by {TOOL} {report['version']}, {report['time']}, account {safe(report['account'])}.",
              "", "| " + " | ".join(header) + " |", "|" + "---|" * len(header)]
     lines += ["| " + " | ".join(safe(v) for v in row) + " |" for row in rows(report)]
+    lines += ["", "SSDF: NIST SP 800-218, version 1.1. References are pointers, not a statement of compliance."]
     return "\n".join(lines) + "\n"
 
 
@@ -700,15 +782,19 @@ def run_audit(gh, repo=None, profile="auto"):
     return report, entries, errors
 
 
-def run_protect(gh, repo, profile="auto", checks=(), codeql=False, dry_run=False, yes=False):
+def run_protect(gh, repo, profile="auto", checks=(), codeql=False, signed=False,
+                dry_run=False, yes=False):
     SCREEN.progress(0, 1, repo)
     try:
-        audit = Audit(gh, repo, profile, checks, codeql)
+        audit = Audit(gh, repo, profile, checks, codeql, signed)
         entry = audit.run()
     finally:
         SCREEN.end_progress()
     show_entry(entry)
     fixes = [f for f in entry["findings"] if f["fix"]]
+    manual = [f["label"] for f in entry["findings"] if f["state"] == GAP and not f["fix"]]
+    if manual:
+        SCREEN.out(f"Left for you to do by hand: {', '.join(manual)}")
     if not fixes:
         SCREEN.out("\nNothing to change.")
         return 3 if count(entry, UNKNOWN) else 0
@@ -721,6 +807,10 @@ def run_protect(gh, repo, profile="auto", checks=(), codeql=False, dry_run=False
         SCREEN.out("    You will use a branch and a pull request" + (
             "." if any("cannot merge" in r["detail"] for r in entry["review"]) else ", which you can merge yourself."))
         SCREEN.out("    Prefer direct pushes? Use the notes profile.")
+    if any(f["id"] == "immutable_releases" for f in fixes):
+        SCREEN.out(f"\n  {SCREEN.mark('warn')} A release script must create a draft, add its files, then publish.")
+    if signed and any(f["id"] == "protect_main" for f in fixes):
+        SCREEN.out(f"\n  {SCREEN.mark('warn')} Unsigned commits will be refused, from your tools and agents too. Set up signing first.")
     if dry_run:
         SCREEN.out("\nDry run: nothing was changed.")
         return 0
@@ -757,7 +847,7 @@ def run_protect(gh, repo, profile="auto", checks=(), codeql=False, dry_run=False
                    + ("" if answer.ok else f": {answer.error}"))
 
     SCREEN.out("\nReading the settings again\n")
-    after = Audit(gh, audit.repo, audit.profile, checks, codeql).run()
+    after = Audit(gh, audit.repo, audit.profile, checks, codeql, signed).run()
     save_report(make_report(gh.account(), [after], []))
     changed = {f["id"] for f in fixes}
     left = [f for f in after["findings"] if f["id"] in changed and f["state"] != OK]
@@ -864,7 +954,8 @@ def show_log():
 
 HELP = """
 What it does
-  Checks 10 protections of a GitHub repository and turns on the missing ones.
+  Checks 13 protections of a GitHub repository and turns on the missing ones.
+  Two are for you to do by hand: the security policy and the pinned actions.
   Choices 1, 2 and 5 only read. Choices 3 and 4 show the changes and ask first.
 
 Two profiles
@@ -910,11 +1001,12 @@ def pick_profile():
     SCREEN.out("How do you change this repository?\n\n"
                "  1  Pull requests    apps, tools, sites         (profile code)\n"
                "  2  Direct pushes    notes, personal documents  (profile notes)\n"
+               "  3  Like 1, and only signed commits: every tool and agent must sign\n"
                "  Enter keeps the current choice, or pull requests if there is none")
     while True:
         text = ask("\nChoice: ")
-        if text in ("", "1", "2"):
-            return {"": "auto", "1": "code", "2": "notes"}[text]
+        if text in ("", "1", "2", "3"):
+            return {"": "auto", "1": "code", "2": "notes", "3": "code"}[text], text == "3"
 
 
 def menu(gh):
@@ -945,7 +1037,7 @@ def menu(gh):
                     SCREEN.clear()
                     _, entries, _ = run_audit(gh, repo)
                     show_entry(entries[0])
-                    if count(entries[0], GAP):
+                    if any(f["fix"] for f in entries[0]["findings"]):
                         SCREEN.out("Choice 3 can turn on what is missing.")
             elif choice == "2":
                 _, entries, errors = run_audit(gh)
@@ -956,9 +1048,9 @@ def menu(gh):
                 wait = bool(repo)
                 if repo:
                     SCREEN.clear()
-                    profile = pick_profile()
+                    profile, signed = pick_profile()
                     SCREEN.clear()
-                    run_protect(gh, repo, profile)
+                    run_protect(gh, repo, profile, signed=signed)
             elif choice == "4":
                 found = backups()
                 if not found:
@@ -1059,6 +1151,7 @@ def build_parser():
     item.add_argument("--check", action="append", default=[], metavar="NAME",
                       help="CI check that must pass before merging (repeatable, exact name)")
     item.add_argument("--require-codeql", action="store_true", help="block merges on high or critical CodeQL alerts")
+    item.add_argument("--require-signed", action="store_true", help="refuse unsigned commits; set up signing first")
     item = command(group, "restore", "Undo the last changes made by ghprotect.",
                    "ghprotect run restore alex/hello", change)
     item.add_argument("repo", metavar="OWNER/REPO")
@@ -1121,7 +1214,8 @@ def dispatch(args, parser):
         return audit_code(entries, errors)
     repo = parse_repo(args.repo)
     if args.object == "protect":
-        return run_protect(gh, repo, args.profile, args.check, args.require_codeql, args.dry_run, args.yes)
+        return run_protect(gh, repo, args.profile, args.check, args.require_codeql, args.require_signed,
+                           args.dry_run, args.yes)
     return run_restore(gh, repo, args.dry_run, args.yes)
 
 

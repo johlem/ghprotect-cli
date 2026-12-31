@@ -121,10 +121,10 @@ class Protect(Base):
     def test_protect_then_audit_then_restore(self):
         before = self.load()["repos"]["alex/hello"]
         out = self.run_tool("run", "protect", "alex/hello", "--yes").stdout
-        self.assertIn("9 applied, 0 failed; 9 of 9 confirmed", out)
+        self.assertIn("10 applied, 0 failed; 10 of 10 confirmed", out)
         self.assertEqual(set(self.states(code=0).values()), {g.OK})
         self.assertIn("Nothing to change", self.run_tool("run", "protect", "alex/hello", "--yes").stdout)
-        self.assertIn("9 undone, 0 not undone", self.run_tool("run", "restore", "alex/hello", "--yes").stdout)
+        self.assertIn("10 undone, 0 not undone", self.run_tool("run", "restore", "alex/hello", "--yes").stdout)
         self.assertEqual(self.load()["repos"]["alex/hello"], before)
         self.assertIn("restore", self.run_tool("show", "log").stdout)
 
@@ -139,8 +139,8 @@ class Protect(Base):
 
     def test_partial_failure(self):
         self.edit(fail={"PUT actions/permissions/workflow": 409})
-        self.assertIn("8 applied, 1 failed", self.run_tool("run", "protect", "alex/hello", "--yes", code=1).stdout)
-        self.assertIn("8 undone", self.run_tool("run", "restore", "alex/hello", "--yes").stdout)
+        self.assertIn("9 applied, 1 failed", self.run_tool("run", "protect", "alex/hello", "--yes", code=1).stdout)
+        self.assertIn("9 undone", self.run_tool("run", "restore", "alex/hello", "--yes").stdout)
 
     def test_notes_profile_is_remembered(self):
         self.run_tool("run", "protect", "alex/hello", "--profile", "notes", "--yes")
@@ -170,6 +170,58 @@ class Protect(Base):
         self.run_tool("run", "protect", "alex/hello", "--profile", "notes", "--check", "x", "--yes", code=2)
 
 
+    def test_signed_commits_are_optional_and_kept(self):
+        self.assertIn("not required", self.run_tool("run", "protect", "alex/hello", "--yes").stdout)
+        out = self.run_tool("run", "protect", "alex/hello", "--require-signed", "--yes").stdout
+        self.assertIn("add: signed commits", out)
+        self.assertIn("Unsigned commits will be refused", out)
+        review = {r["id"]: r["items"] for r in self.report("alex/hello", code=0)["repositories"][0]["review"]}
+        self.assertEqual(review["signed_commits"], ["required"])
+
+
+class ByHand(Base):
+    """Checks that ghprotect reports but cannot fix."""
+
+    def find(self, key, code=1, repo="alex/hello"):
+        return next(f for f in self.report(repo, code=code)["repositories"][0]["findings"] if f["id"] == key)
+
+    def test_security_policy_places(self):
+        for place in ("SECURITY.md", ".github/security.md", "docs/SECURITY.md"):
+            self.edit(files={place: "x"})
+            self.assertEqual(self.find("security_policy")["state"], g.OK, place)
+        self.edit(files={"README.md": "x", "src/SECURITY.md": "x"})
+        self.assertEqual(self.find("security_policy")["state"], g.GAP)
+        data = self.load()
+        data["repos"]["alex/.github"] = {**data["repos"]["alex/recipes"], "files": {"SECURITY.md": "x"}}
+        self.save(data)
+        self.assertIn("account", self.find("security_policy")["detail"])
+
+    def test_pinned_actions(self):
+        text = """
+          # - uses: old/comment@v1
+          - uses: ./local
+          - uses: "actions/checkout@v7"   # tag
+          - {name: x, uses: other/tool@main}
+          - uses: good/one@%s # v1
+          - uses: docker://alpine:3
+          - run: echo reuses: nothing@v1
+        """ % ("b" * 40)
+        self.assertEqual(g.actions_used(text), ["actions/checkout@v7", "other/tool@main", "good/one@" + "b" * 40, "docker://alpine:3"])
+        self.edit(files={".github/workflows/a.yml": text, ".github/workflows/notes.txt": "uses: x/y@v1"})
+        found = self.find("pinned_actions")
+        self.assertEqual(found["state"], g.GAP)
+        self.assertEqual(found["detail"], "by hand: actions/checkout@v7, docker://alpine:3, other/tool@main")
+        self.edit(fail={"GET contents/.github/workflows/a.yml": 500})
+        self.assertEqual(self.find("pinned_actions")["state"], g.UNKNOWN)
+
+    def test_protect_says_what_is_left(self):
+        self.edit(files={})
+        out = self.run_tool("run", "protect", "alex/hello", "--yes").stdout
+        self.assertIn("Left for you to do by hand: Security policy", out)
+        self.assertIn("Nothing to change", self.run_tool("run", "protect", "alex/hello", "--yes").stdout)
+        self.run_tool("run", "audit", "alex/hello", code=1)
+
+
 class Merge(unittest.TestCase):
     def test_existing_rules_are_never_relaxed(self):
         have = copy.deepcopy(g.main_ruleset("code", ["a"]))
@@ -196,12 +248,13 @@ class Exports(Base):
         self.edit(keys=[{"title": "=HYPERLINK(1)|x", "read_only": True}])
         self.run_tool("run", "audit", "alex/hello", "-o", "a.csv", code=1)
         table = list(csv.reader(io.StringIO((self.dir / "a.csv").read_text())))
-        self.assertEqual(len(table), 16)
+        self.assertEqual(len(table), 20)
         self.assertIn("'=HYPERLINK(1)|x (read)", [row[5] for row in table])
         self.assertTrue(json.loads((self.dir / "a.csv.meta.json").read_text())["complete"])
         self.run_tool("export", "report", "-o", "a.md")
         text = (self.dir / "a.md").read_text()
-        self.assertEqual(sum(line.startswith("| alex/hello") for line in text.splitlines()), 15)
+        self.assertEqual(sum(line.startswith("| alex/hello") for line in text.splitlines()), 19)
+        self.assertIn("SP 800-204D PULL-PUSH-REQ-3", text)
         self.assertIn(r"\|x", text)
         self.run_tool("export", "report", "-o", "a.md", code=2)
         self.run_tool("export", "report", "-o", "a.md", "--force")
@@ -209,6 +262,14 @@ class Exports(Base):
 
     def test_no_report_yet(self):
         self.run_tool("export", "report", code=1)
+
+
+class Nist(Base):
+    def test_every_protection_has_a_reference(self):
+        entry = self.report("alex/hello")["repositories"][0]
+        self.assertEqual(len(entry["findings"]), 13)
+        self.assertTrue(all(f["nist"] for f in entry["findings"]))
+        self.assertLessEqual(set(g.NIST), {f["id"] for f in entry["findings"] + entry["review"]})
 
 
 class Usage(Base):
@@ -263,10 +324,10 @@ class Menu(Base):
         before = self.load()["repos"]["alex/hello"]
         code, text = self.play("3\n", "hello\n", "1\n", "y\n", "\n", "5\n", "out.md\n", "\n", "q\n")
         self.assertEqual(code, 0, text)
-        self.assertIn("9 of 9 confirmed", text)
+        self.assertIn("10 of 10 confirmed", text)
         self.assertTrue((self.dir / "out.md").exists())
         code, text = self.play("4\n", "1\n", "y\n", "\n", "q\n")
-        self.assertIn("9 undone", text)
+        self.assertIn("10 undone", text)
         self.assertEqual(self.load()["repos"]["alex/hello"], before)
 
     def test_no_is_the_default_and_interrupt_is_clean(self):
